@@ -1,0 +1,186 @@
+name: Farmaster Remote (Windows 32-bit / Sciter build)
+
+# 32-bitowy (i686) wariant FarmasterRustDesk dla starych aptecznych stacji
+# (Win10 x86), na ktorych Flutterowy build x64 nie wstaje (os error 216).
+# Flutter Windows desktop jest x64-ONLY — dlatego dla 32-bit uzywamy wariantu
+# Sciter (feature `inline`), zgodnie z upstreamowym jobem `build-for-windows-sciter`
+# (flutter-build.yml: "The fallback for the flutter version, we use Sciter for 32bit
+# Windows"). Rebrand (APP_NAME/serwer/klucz) jest arch-niezalezny -> ten sam patch
+# co w farmaster-windows.yml.
+
+on:
+  workflow_dispatch:
+
+env:
+  SCITER_RUST_VERSION: "1.75"
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
+  VERSION: "1.4.7"
+  UPLOAD_ARTIFACT: "true"
+  SIGN_BASE_URL: "-2"
+
+jobs:
+  build-windows-sciter:
+    name: Farmaster Remote x86 (Sciter)
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - {
+              target: i686-pc-windows-msvc,
+              os: windows-2022,
+              arch: x86,
+              vcpkg-triplet: x86-windows-static,
+            }
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      # Identyczny rebrand jak w farmaster-windows.yml (Flutter) — patche sa w
+      # wspoldzielonym kodzie Rust (hbb_common/config.rs) i src/tray.rs, wiec
+      # arch-niezalezne. Ikona: dla Sciter liczy sie res/icon.ico.
+      - name: Farmaster rebrand + no-tray patch
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          cfg = "libs/hbb_common/src/config.rs"
+          s = open(cfg, encoding="utf-8").read()
+          s = s.replace('APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned())',
+                        'APP_NAME: RwLock<String> = RwLock::new("FarmasterRustDesk".to_owned())')
+          s = s.replace('pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];',
+                        'pub const RENDEZVOUS_SERVERS: &[&str] = &["rust.farmaster.pl"];')
+          s = s.replace('pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";',
+                        'pub const RS_PUB_KEY: &str = "LyQi7EbqETYAVjfQg7x5bKH6xVntOZHp0sCSxwGqlAw=";')
+          assert "FarmasterRustDesk" in s, "APP_NAME patch failed"
+          assert "rust.farmaster.pl" in s, "RENDEZVOUS patch failed"
+          assert "LyQi7EbqETYAVjfQg7x5bKH6xVntOZHp0sCSxwGqlAw=" in s, "RS_PUB_KEY patch failed"
+          open(cfg, "w", encoding="utf-8").write(s)
+          tr = "src/tray.rs"
+          t = open(tr, encoding="utf-8").read()
+          t = t.replace("pub fn start_tray() {",
+                        "#[allow(unreachable_code)]\npub fn start_tray() {\n    #[cfg(windows)]\n    return;", 1)
+          assert "#[cfg(windows)]\n    return;" in t, "tray patch failed"
+          open(tr, "w", encoding="utf-8").write(t)
+          print("config.rs + tray.rs patched OK")
+          PY
+          cp -f farmaster/app_icon.ico res/icon.ico
+          echo "Farmaster green icon placed (res/icon.ico)"
+
+      # 32-bitowy LLVM/Clang — upstream uzywa dedykowanej akcji install-llvm-action-32bit.
+      - name: Install LLVM and Clang (32-bit)
+        uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce # no release tag; commit 2026-05-26
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      # Nightly Z abi_thiscall — wymagane przez sciter na i686 (patrz upstream komentarz).
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: nightly-2023-10-13-${{ matrix.job.target }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: ${{ matrix.job.os }}-sciter
+
+      - name: Setup vcpkg with Github Actions binary cache
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+        run: |
+          if ! $VCPKG_ROOT/vcpkg \
+            install \
+            --triplet ${{ matrix.job.vcpkg-triplet }} \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+        shell: bash
+
+      - name: Build rustdesk (Sciter, i686)
+        id: build
+        shell: bash
+        run: |
+          python3 res/inline-sciter.py
+          # Patch sciter x86 (osobny branch rust-sciter dla 32-bit)
+          sed -i 's/branch = "dyn"/branch = "dyn_x86"/g' ./Cargo.toml
+          cargo update -p sciter-rs --precise 674e07d3066ca9a92ced3816203ab6b652629d1e
+          cargo build --locked --features inline,vram,hwcodec --release --bins
+          mkdir -p ./Release
+          mv ./target/release/rustdesk.exe ./Release/rustdesk.exe
+          # Sciter DLL dla x86 (x32)
+          curl -LJ -o ./Release/sciter.dll https://github.com/c-smile/sciter-sdk/raw/master/bin.win/x32/sciter.dll
+          # FarmasterRustDesk.exe obok (APP_NAME baked w config.rs; nazwa pliku
+          # dla wariantu folderowego — usluga startuje po APP_NAME).
+          cp -f ./Release/rustdesk.exe ./Release/FarmasterRustDesk.exe
+          echo "output_folder=./Release" >> $GITHUB_OUTPUT
+          curl -LJ -o ./usbmmidd_v2.zip https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip
+          unzip usbmmidd_v2.zip
+          # x86 exe nie zainstaluje sterownika na x64 — zostaw deviceinstaller64.exe.
+          rm -rf ./usbmmidd_v2/deviceinstaller.exe ./usbmmidd_v2/usbmmidd.bat
+          mv ./usbmmidd_v2 ./Release || true
+
+      - name: find Runner.res
+        continue-on-error: true
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res");
+          if [ "$runner_res" == "" ]; then
+            echo "Runner.res: not found";
+          else
+            echo "Runner.res: $runner_res";
+            cp $runner_res ./libs/portable/Runner.res;
+            ls -l ./libs/portable/Runner.res;
+          fi
+
+      - name: Upload unsigned app folder
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: farmaster-remote-windows-i686-folder
+          path: ./Release
+
+      - name: Build self-extracted executable
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../Release/ -o . -e ../../Release/rustdesk.exe
+          popd
+          mkdir -p ./SignOutput
+          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/farmaster-remote-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
+          sha256sum ./SignOutput/*.exe
+
+      - name: Upload Farmaster portable exe (32-bit)
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: farmaster-remote-windows-i686-exe
+          path: ./SignOutput/*.exe
