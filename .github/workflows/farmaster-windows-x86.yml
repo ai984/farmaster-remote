@@ -1,0 +1,182 @@
+name: Farmaster Remote (Windows 32-bit / Sciter build)
+
+# 32-bitowy (i686) wariant FarmasterRustDesk dla starych aptecznych stacji
+# (Win10 x86), na ktorych Flutterowy build x64 nie wstaje (os error 216).
+# Flutter Windows desktop jest x64-ONLY — dlatego dla 32-bit uzywamy wariantu
+# Sciter (feature `inline`), zgodnie z upstreamowym jobem `build-for-windows-sciter`
+# (flutter-build.yml: "The fallback for the flutter version, we use Sciter for 32bit
+# Windows"). Rebrand (APP_NAME/serwer/klucz) jest arch-niezalezny -> ten sam patch
+# co w farmaster-windows.yml.
+
+on:
+  workflow_dispatch:
+
+env:
+  SCITER_RUST_VERSION: "1.75"
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  # Bez cache GitHuba, jak wydania upstreamu.
+  VCPKG_BINARY_SOURCES: "clear"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-sciter:
+    name: Farmaster Remote x86 (Sciter)
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - {
+              target: i686-pc-windows-msvc,
+              os: windows-2022,
+              arch: x86,
+              vcpkg-triplet: x86-windows-static,
+            }
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      # Identyczny rebrand jak w farmaster-windows.yml (Flutter) — patche sa w
+      # wspoldzielonym kodzie Rust (hbb_common/config.rs) i src/tray.rs, wiec
+      # arch-niezalezne. Ikona: dla Sciter liczy sie res/icon.ico.
+      - name: Farmaster rebrand + no-tray patch
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          cfg = "libs/hbb_common/src/config.rs"
+          s = open(cfg, encoding="utf-8").read()
+          s = s.replace('APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned())',
+                        'APP_NAME: RwLock<String> = RwLock::new("FarmasterRustDesk".to_owned())')
+          s = s.replace('pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];',
+                        'pub const RENDEZVOUS_SERVERS: &[&str] = &["rust.farmaster.pl"];')
+          s = s.replace('pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";',
+                        'pub const RS_PUB_KEY: &str = "LyQi7EbqETYAVjfQg7x5bKH6xVntOZHp0sCSxwGqlAw=";')
+          assert "FarmasterRustDesk" in s, "APP_NAME patch failed"
+          assert "rust.farmaster.pl" in s, "RENDEZVOUS patch failed"
+          assert "LyQi7EbqETYAVjfQg7x5bKH6xVntOZHp0sCSxwGqlAw=" in s, "RS_PUB_KEY patch failed"
+          open(cfg, "w", encoding="utf-8").write(s)
+          tr = "src/tray.rs"
+          t = open(tr, encoding="utf-8").read()
+          t = t.replace("pub fn start_tray() {",
+                        "#[allow(unreachable_code)]\npub fn start_tray() {\n    #[cfg(windows)]\n    return;", 1)
+          assert "#[cfg(windows)]\n    return;" in t, "tray patch failed"
+          open(tr, "w", encoding="utf-8").write(t)
+          print("config.rs + tray.rs patched OK")
+          PY
+          cp -f farmaster/app_icon.ico res/icon.ico
+          echo "Farmaster green icon placed (res/icon.ico)"
+
+      # 32-bitowy LLVM/Clang — upstream uzywa dedykowanej akcji install-llvm-action-32bit.
+      - name: Install LLVM and Clang (32-bit)
+        uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce # no release tag; commit 2026-05-26
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      # Nightly Z abi_thiscall — wymagane przez sciter na i686 (patrz upstream komentarz).
+      # rustup >= 1.29.1 na x64 wymaga --force-non-host dla toolchaina i686.
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install nightly-2023-10-13-${{ matrix.job.target }} \
+            --target ${{ matrix.job.target }} --component rustfmt \
+            --profile minimal --no-self-update --force-non-host
+          rustup default nightly-2023-10-13-${{ matrix.job.target }} --force-non-host
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+        run: |
+          if ! $VCPKG_ROOT/vcpkg \
+            install \
+            --triplet ${{ matrix.job.vcpkg-triplet }} \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+        shell: bash
+
+      - name: Build rustdesk (Sciter, i686)
+        id: build
+        shell: bash
+        run: |
+          python3 res/inline-sciter.py
+          # Patch sciter x86 (osobny branch rust-sciter dla 32-bit)
+          sed -i 's/branch = "dyn"/branch = "dyn_x86"/g' ./Cargo.toml
+          cargo update -p sciter-rs --precise 674e07d3066ca9a92ced3816203ab6b652629d1e
+          cargo build --locked --features inline,vram,hwcodec --release --bins
+          mkdir -p ./Release
+          mv ./target/release/rustdesk.exe ./Release/rustdesk.exe
+          # Sciter DLL dla x86 (x32)
+          curl -LJ -o ./Release/sciter.dll https://github.com/c-smile/sciter-sdk/raw/f33df075d9eb2f8d252cb88f1b2c8096e56197ed/bin.win/x32/sciter.dll
+          echo "285f3e6a051a7c61845cd7e4d2120781b6bdf411239f70a85c65b38a52d38f28  ./Release/sciter.dll" | sha256sum -c -
+          # FarmasterRustDesk.exe obok (APP_NAME baked w config.rs; nazwa pliku
+          # dla wariantu folderowego — usluga startuje po APP_NAME).
+          cp -f ./Release/rustdesk.exe ./Release/FarmasterRustDesk.exe
+          echo "output_folder=./Release" >> $GITHUB_OUTPUT
+          curl -LJ -o ./usbmmidd_v2.zip https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip
+          echo "629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51  usbmmidd_v2.zip" | sha256sum -c -
+          unzip usbmmidd_v2.zip
+          # x86 exe nie zainstaluje sterownika na x64 — zostaw deviceinstaller64.exe.
+          rm -rf ./usbmmidd_v2/deviceinstaller.exe ./usbmmidd_v2/usbmmidd.bat
+          mv ./usbmmidd_v2 ./Release || true
+
+      - name: find Runner.res
+        continue-on-error: true
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res");
+          if [ "$runner_res" == "" ]; then
+            echo "Runner.res: not found";
+          else
+            echo "Runner.res: $runner_res";
+            cp $runner_res ./libs/portable/Runner.res;
+            ls -l ./libs/portable/Runner.res;
+          fi
+
+      - name: Upload unsigned app folder
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: farmaster-remote-windows-i686-folder
+          path: ./Release
+
+      # Szablon paczki jak w farmaster-windows.yml.
+      - name: Build packer template
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          mkdir -p packer-payload packer-template
+          cp LICENCE packer-payload/LICENCE.txt
+          touch packer-payload/rustdesk.exe
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../packer-payload -o . -e rustdesk.exe --exclude-exe -t "${{ matrix.job.target }}"
+          popd
+          cp ./target/${{ matrix.job.target }}/release/rustdesk-portable-packer.exe ./packer-template/packer.exe
+
+      - name: Upload unsigned packer template
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: farmaster-remote-windows-i686-packer
+          path: ./packer-template
+          if-no-files-found: error
