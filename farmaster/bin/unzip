@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# unzip [-q] [-o] plik.zip [-d katalog] przez 7-Zip: nowsze obrazy windows-2022 nie maja unzip,
+# ktorego uzywa flutter-action.
+dir=.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -d) dir="$2"; shift ;;
+    -*) ;;
+    *) zip="$1" ;;
+  esac
+  shift
+done
+exec 7z x -y -bso0 -bsp0 "-o$dir" "$zip"

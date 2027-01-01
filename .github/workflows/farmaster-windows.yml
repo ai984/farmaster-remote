@@ -53,6 +53,10 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Provide unzip
+        shell: bash
+        run: command -v unzip || cygpath -w "$PWD/farmaster/bin" >> "$GITHUB_PATH"
+
       - name: Farmaster rebrand + no-tray patch
         shell: bash
         run: |

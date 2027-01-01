@@ -43,6 +43,10 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Provide unzip
+        shell: bash
+        run: command -v unzip || cygpath -w "$PWD/farmaster/bin" >> "$GITHUB_PATH"
+
       # Identyczny rebrand jak w farmaster-windows.yml (Flutter) — patche sa w
       # wspoldzielonym kodzie Rust (hbb_common/config.rs) i src/tray.rs, wiec
       # arch-niezalezne. Ikona: dla Sciter liczy sie res/icon.ico.
